@@ -1,0 +1,13 @@
+name: bearing
+channels: [conda-forge]
+dependencies:
+  - python=3.11
+  - numpy=1.26
+  - scipy=1.11
+  - pandas=2.1
+  - matplotlib-base=3.8
+  - snakemake-minimal=8
+  - pytest
+  - pip
+  - pip:
+      - kaggle

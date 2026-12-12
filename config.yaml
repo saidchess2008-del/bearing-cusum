@@ -1,0 +1,4 @@
+channel: 4     # 0-based index; bearing 3 corresponds to channels 4 and 5
+n_base: 300    # number of initial snapshots treated as healthy baseline
+k: 0.5         # CUSUM reference value (allowance parameter)
+alpha: 0.05    # family-wise false alarm probability over the monitoring window
