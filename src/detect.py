@@ -1,118 +1,180 @@
-import argparse
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
 import numpy as np
-import pandas as pd
 from scipy.optimize import curve_fit
 from scipy.stats import mannwhitneyu
 
-# True indicates log-transformation prior to baseline standardization
-FEATURES = {"rms": True, "kurtosis": False, "env_bpfi": True}
+
+def standardize(
+    values: np.ndarray,
+    n_base: int,
+    use_log: bool = False,
+) -> np.ndarray:
+    arr = np.asarray(values, dtype=float)
+    y = np.log(np.clip(arr, 1e-12, None)) if use_log else arr.copy()
+    base = y[:n_base]
+    mu = float(np.mean(base))
+    sd = float(np.std(base, ddof=1))
+    if sd <= 0.0 or not np.isfinite(sd):
+        sd = 1.0
+    return (y - mu) / sd
 
 
-def standardize(y, n_base):
-    """Z-score standardize a series using the first n_base healthy baseline samples."""
-    return (y - y[:n_base].mean()) / y[:n_base].std(ddof=1)
+def cusum(z: np.ndarray, k: float = 0.5) -> np.ndarray:
+    arr = np.asarray(z, dtype=float)
+    out = np.zeros(len(arr), dtype=float)
+    acc = 0.0
+    for i, val in enumerate(arr):
+        acc = max(0.0, acc + float(val) - float(k))
+        out[i] = acc
+    return out
 
 
-def cusum(z, k=0.5):
-    """Compute one-sided upper tabular CUSUM statistic with allowance k."""
-    s = np.zeros_like(z)
-    s[0] = max(0.0, z[0] - k)
-    for i in range(1, len(z)):
-        s[i] = max(0.0, s[i - 1] + z[i] - k)
-    return s
+def first_alarm(s: np.ndarray, h: float) -> Optional[int]:
+    arr = np.asarray(s, dtype=float)
+    hits = np.flatnonzero(arr > float(h))
+    return int(hits[0]) if hits.size > 0 else None
 
 
-def first_alarm(s, h):
-    """Return the first index where CUSUM exceeds threshold h, or None if never triggered."""
-    idx = np.flatnonzero(s > h)
-    return int(idx[0]) if idx.size else None
+def sample_block_indices(
+    n_base: int,
+    n_future: int,
+    block_len: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    if block_len <= 1 or n_base <= block_len:
+        return rng.integers(0, n_base, size=n_future)
+    n_blocks = int(np.ceil(n_future / block_len))
+    starts = rng.integers(0, n_base - block_len + 1, size=n_blocks)
+    idx = np.concatenate([np.arange(start, start + block_len) for start in starts])
+    return idx[:n_future]
 
 
-def calibrate_h(z_base, n_future, k=0.5, alpha=0.05, n_sim=1000, seed=0):
-    """Calibrate threshold h via iid baseline bootstrap so P(false alarm in n_future steps) = alpha."""
+def calibrate_h(
+    z_base: np.ndarray,
+    n_future: int,
+    k: float = 0.5,
+    alpha: float = 0.05,
+    n_sim: Optional[int] = None,
+    n_boot: int = 1000,
+    block_len: int = 1,
+    seed: int = 42,
+) -> float:
+    mat = np.asarray(z_base, dtype=float)
+    if mat.ndim == 1:
+        mat = mat[:, None]
+    if mat.shape[0] == 0 or mat.shape[1] == 0:
+        raise ValueError("z_base must be non-empty")
+    if n_future <= 0:
+        raise ValueError("n_future must be positive")
+
+    sims = int(n_sim if n_sim is not None else n_boot)
     rng = np.random.default_rng(seed)
-    sims = rng.choice(z_base, size=(n_sim, n_future))
-    s = np.zeros(n_sim)
-    smax = np.zeros(n_sim)
-    for i in range(n_future):
-        s = np.maximum(0.0, s + sims[:, i] - k)
-        smax = np.maximum(smax, s)
-    return float(np.quantile(smax, 1 - alpha))
+    n_base, n_features = mat.shape
+    boot_maxima = np.empty(sims, dtype=float)
+
+    for b in range(sims):
+        idx = sample_block_indices(n_base, n_future, block_len, rng)
+        sample_2d = mat[idx, :]
+        max_val = 0.0
+        for col in range(n_features):
+            traj = cusum(sample_2d[:, col], k=k)
+            if traj.size > 0:
+                max_val = max(max_val, float(np.max(traj)))
+        boot_maxima[b] = max_val
+
+    return float(np.quantile(boot_maxima, 1.0 - float(alpha)))
 
 
-def exp_model(t, a, b, tau):
-    """Exponential degradation model: a + b * exp(t / tau)."""
-    return a + b * np.exp(t / tau)
+def calibrate_joint_cusum_threshold(
+    z_base_matrix: np.ndarray,
+    n_future: int,
+    k: float = 0.5,
+    alpha: float = 0.05,
+    n_boot: int = 2000,
+    block_len: int = 1,
+    seed: int = 42,
+) -> float:
+    return calibrate_h(
+        z_base=z_base_matrix,
+        n_future=n_future,
+        k=k,
+        alpha=alpha,
+        n_boot=n_boot,
+        block_len=block_len,
+        seed=seed,
+    )
 
 
-def fit_degradation(t, y):
-    """Fit the exponential degradation curve to post-alarm feature values."""
-    p0 = [y.min(), max(y.max() - y.min(), 1e-6), max((t[-1] - t[0]) / 3, 1.0)]
-    popt, pcov = curve_fit(exp_model, t, y, p0=p0, maxfev=20000)
-    r2 = 1 - np.sum((y - exp_model(t, *popt)) ** 2) / np.sum((y - y.mean()) ** 2)
-    return popt, np.sqrt(np.diag(pcov)), float(r2)
+def run_post_baseline_cusum(
+    z: np.ndarray,
+    n_base: int,
+    k: float,
+    h: float,
+) -> Tuple[np.ndarray, Optional[int]]:
+    arr = np.asarray(z, dtype=float)
+    s_full = np.zeros(len(arr), dtype=float)
+    if n_base < len(arr):
+        s_full[n_base:] = cusum(arr[n_base:], k=k)
+        rel_alarm = first_alarm(s_full[n_base:], h=h)
+        if rel_alarm is not None:
+            return s_full, int(n_base + rel_alarm)
+    return s_full, None
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Calibrate CUSUM thresholds and detect bearing fault onset.")
-    ap.add_argument("--features", required=True, help="Input CSV produced by src.features")
-    ap.add_argument("--n-base", type=int, default=300, help="Number of healthy baseline snapshots")
-    ap.add_argument("--k", type=float, default=0.5, help="CUSUM allowance parameter")
-    ap.add_argument("--alpha", type=float, default=0.05, help="Target overall false-alarm probability")
-    ap.add_argument("--table", required=True, help="Output summary detection table CSV")
-    ap.add_argument("--series", required=True, help="Output normalized CUSUM time-series CSV")
-    ap.add_argument("--fits", required=True, help="Output exponential fit parameters CSV")
-    a = ap.parse_args()
-
-    df = pd.read_csv(a.features)
-    t = df["hours"].to_numpy()
-    n_base = a.n_base
-    series = pd.DataFrame({"hours": t})
-    rows, fits = [], []
-
-    for f, use_log in FEATURES.items():
-        raw = df[f].to_numpy()
-        y = np.log(raw) if use_log else raw
-        z = standardize(y, n_base)
-        h = calibrate_h(z[:n_base], len(z) - n_base, a.k, a.alpha)
-        s = cusum(z, a.k)
-        series[f + "_cusum"] = s / h
-        al = first_alarm(s[n_base:], h)
-        row = {
-            "feature": f,
-            "h": h,
-            "alarm_idx": np.nan,
-            "alarm_hours": np.nan,
-            "lead_hours": np.nan,
-            "mw_p": np.nan,
-        }
-        if al is not None:
-            i = n_base + al
-            row.update(
-                alarm_idx=i,
-                alarm_hours=t[i],
-                lead_hours=t[-1] - t[i],
-                mw_p=mannwhitneyu(y[:n_base], y[i:i + 50], alternative="less").pvalue,
-            )
-            try:
-                popt, perr, r2 = fit_degradation(t[i:] - t[i], raw[i:])
-                fits.append({
-                    "feature": f,
-                    "t0": t[i],
-                    "a": popt[0],
-                    "b": popt[1],
-                    "tau": popt[2],
-                    "tau_err": perr[2],
-                    "r2": r2,
-                })
-            except RuntimeError:
-                pass
-        rows.append(row)
-
-    pd.DataFrame(rows).to_csv(a.table, index=False)
-    series.to_csv(a.series, index=False)
-    pd.DataFrame(fits, columns=["feature", "t0", "a", "b", "tau", "tau_err", "r2"]).to_csv(a.fits, index=False)
+def mann_whitney_post_alarm_pvalue(
+    y: np.ndarray,
+    n_base: int,
+    alarm_idx: Optional[int],
+    window_size: int = 50,
+) -> Optional[float]:
+    if alarm_idx is None:
+        return None
+    arr = np.asarray(y, dtype=float)
+    base_seg = arr[:n_base]
+    post_seg = arr[alarm_idx : min(len(arr), alarm_idx + window_size)]
+    if base_seg.size == 0 or post_seg.size == 0:
+        return None
+    stat = mannwhitneyu(post_seg, base_seg, alternative="greater")
+    return float(stat.pvalue)
 
 
-if __name__ == "__main__":
-    main()
+def exp_model(t_rel: np.ndarray, a: float, b: float, tau: float) -> np.ndarray:
+    return a + b * np.exp(t_rel / tau)
+
+
+def fit_degradation(
+    times_h: np.ndarray,
+    values: np.ndarray,
+    t0_h: Optional[float] = None,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[float]]:
+    t_arr = np.asarray(times_h, dtype=float)
+    y_arr = np.asarray(values, dtype=float)
+    if t_arr.size < 4 or y_arr.size != t_arr.size:
+        return None, None, None
+
+    t0 = float(t_arr[0]) if t0_h is None else float(t0_h)
+    mask = t_arr >= t0
+    if int(np.sum(mask)) < 4:
+        return None, None, None
+
+    t_rel = t_arr[mask] - t0
+    y_sub = y_arr[mask]
+    span = max(1.0, float(t_rel[-1] - t_rel[0]))
+    p0 = [
+        float(np.min(y_sub)),
+        max(1e-6, float(y_sub[0] - np.min(y_sub))),
+        span / 3.0,
+    ]
+
+    try:
+        popt, pcov = curve_fit(exp_model, t_rel, y_sub, p0=p0, maxfev=20000)
+        pred = exp_model(t_rel, *popt)
+        ss_res = float(np.sum((y_sub - pred) ** 2))
+        ss_tot = float(np.sum((y_sub - np.mean(y_sub)) ** 2))
+        r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
+        return popt, pcov, r2
+    except Exception:
+        return None, None, None

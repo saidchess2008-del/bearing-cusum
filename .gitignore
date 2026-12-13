@@ -1,6 +1,8 @@
-data/raw/
 __pycache__/
 *.py[cod]
-.snakemake/
+*$py.class
 .pytest_cache/
-*.zip.venv/
+.snakemake/
+.venv/
+*.zip
+data/raw/
