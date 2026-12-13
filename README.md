@@ -42,6 +42,7 @@ bearing-cusum/
 │   ├── features.py
 │   ├── detect.py
 │   └── plots.py
+│   └── run_analysis.py
 ├── tests/
 │   └── test_core.py
 ├── results/
